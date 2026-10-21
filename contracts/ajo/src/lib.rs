@@ -70,6 +70,26 @@ pub enum Error {
     InvalidTokenIssuer = 1,
     /// State-changing circle operations are disabled while the admin pause is active.
     CirclePaused = 2,
+    /// The address passed to `get_member_contribution_status` is not a member
+    /// of this circle (issue #246).
+    NotAMember = 3,
+}
+
+// ─── Contribution status (issue #246) ────────────────────────────────────────
+
+/// Payment status of a specific member for the current cycle.
+///
+/// Returned by `get_member_contribution_status`.
+///
+/// - `Paid`    — the member has already contributed for the current cycle.
+/// - `Pending` — the cycle is still open and the member has not yet contributed.
+/// - `Overdue` — the payout deadline has passed and the member has not contributed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContributionStatus {
+    Paid,
+    Pending,
+    Overdue,
 }
 
 // ─── Storage keys ─────────────────────────────────────────────────────────────
@@ -825,6 +845,59 @@ impl AjoContract {
         result
     }
 
+    /// Read-only: get payment status for a specific member in the current cycle.
+    ///
+    /// Returns:
+    /// - `ContributionStatus::Paid`    — member has already contributed.
+    /// - `ContributionStatus::Pending` — cycle is still open, not yet contributed.
+    /// - `ContributionStatus::Overdue` — payout deadline has passed, not contributed.
+    ///
+    /// Returns `Error::NotAMember` if the address is not a member of this circle.
+    ///
+    /// This is a read-only view function; no auth required (issue #246).
+    pub fn get_member_contribution_status(
+        env: Env,
+        member: Address,
+    ) -> Result<ContributionStatus, Error> {
+        let members: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Members)
+            .unwrap_or(Vec::new(&env));
+
+        if !members.contains(&member) {
+            return Err(Error::NotAMember);
+        }
+
+        let current_cycle: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurrentCycle)
+            .unwrap_or(0);
+
+        // If the circle has not started yet, use cycle 1 for join contributions.
+        let check_cycle = if current_cycle == 0 { 1 } else { current_cycle };
+
+        let paid = Self::get_temp_contribution(&env, &member, check_cycle);
+        if paid {
+            return Ok(ContributionStatus::Paid);
+        }
+
+        // Determine whether the deadline has passed.
+        let next_payout_time: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextPayoutTime)
+            .unwrap_or(0);
+
+        let now = env.ledger().timestamp();
+        if next_payout_time > 0 && now >= next_payout_time {
+            Ok(ContributionStatus::Overdue)
+        } else {
+            Ok(ContributionStatus::Pending)
+        }
+    }
+
     /// Propose a new admin. Only the current admin can call this.
     /// The proposed admin must call `accept_admin` to complete the transfer.
     pub fn propose_admin(env: Env, new_admin: Address) {
@@ -1361,7 +1434,86 @@ mod tests {
             "'contribution_made' event schema changed: expected (member: Address, amount: i128, cycle: u32)"
         );
     }
+
+    // ── Tests for get_member_contribution_status (issue #246) ─────────────────
+
+    #[test]
+    fn test_contribution_status_paid() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_, members, _, _, client) = setup(&env);
+
+        // Join circle — first join contribution counts as cycle 1 "paid"
+        for m in members.iter() {
+            client.join(m);
+        }
+
+        // After all members join, circle starts at cycle 1
+        let member = members.get(0).unwrap();
+        let status = client.get_member_contribution_status(&member).unwrap();
+        assert_eq!(status, ContributionStatus::Paid, "member who joined should be Paid for cycle 1");
+    }
+
+    #[test]
+    fn test_contribution_status_pending() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, members, _, token, client) = setup(&env);
+
+        // All members join so circle starts
+        for m in members.iter() {
+            client.join(m);
+        }
+
+        // Advance past payout time and payout cycle 1
+        env.ledger().with_mut(|l| l.timestamp = 86401);
+        client.payout();
+
+        // Now in cycle 2 — no one has contributed yet, deadline not passed
+        // (next payout is at 86401 + 86400 = 172801, current time is 86401)
+        let member = members.get(0).unwrap();
+        // Mint tokens for cycle 2 contribution
+        let _ = token; // silence unused warning
+        let _ = admin;
+        let status = client.get_member_contribution_status(&member).unwrap();
+        assert_eq!(status, ContributionStatus::Pending, "member should be Pending before contributing in cycle 2");
+    }
+
+    #[test]
+    fn test_contribution_status_overdue() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_, members, _, _, client) = setup(&env);
+
+        // All members join
+        for m in members.iter() {
+            client.join(m);
+        }
+
+        // Advance past payout time without contributing — deadline has passed
+        env.ledger().with_mut(|l| l.timestamp = 86401);
+        client.payout();
+
+        // Advance well past next payout deadline (172801) without contributing cycle 2
+        env.ledger().with_mut(|l| l.timestamp = 200_000);
+
+        let member = members.get(0).unwrap();
+        let status = client.get_member_contribution_status(&member).unwrap();
+        assert_eq!(status, ContributionStatus::Overdue, "member should be Overdue after deadline passes without contributing");
+    }
+
+    #[test]
+    fn test_contribution_status_not_a_member() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_, _, _, _, client) = setup(&env);
+
+        let stranger = Address::generate(&env);
+        let result = client.try_get_member_contribution_status(&stranger);
+        assert!(result.is_err(), "non-member should get NotAMember error");
+    }
 }
+
 
 #[cfg(test)]
 mod integration_tests;
